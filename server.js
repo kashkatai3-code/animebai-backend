@@ -20,6 +20,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "k_r_m_n_09";
 const SECRET_LOGIN = process.env.SECRET_LOGIN || "ванпис";
 const SECRET_PASSWORD = process.env.SECRET_PASSWORD || "kashkatai";
 const LOCK_DURATION_MS = 24 * 60 * 60 * 1000;
+const MAX_SEASONS = 10;
 
 const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME || "anime-videos";
 const R2_PUBLIC_URL = String(
@@ -68,7 +69,7 @@ app.use((req, res, next) => {
   );
   res.header(
     "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, x-admin-password, x-secret-login, x-secret-password, x-file-name, x-episode-number"
+    "Content-Type, Authorization, x-admin-password, x-secret-login, x-secret-password, x-file-name, x-episode-number, x-season-number"
   );
   res.header(
     "Cache-Control",
@@ -84,6 +85,12 @@ app.use((req, res, next) => {
 
 app.use("/uploads", express.static(UPLOADS_DIR));
 app.use(express.json({ limit: "10mb" }));
+
+function clampSeason(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 1) return 1;
+  return Math.min(MAX_SEASONS, Math.floor(num));
+}
 
 function writeJsonAtomic(filePath, data) {
   const tmpFile = `${filePath}.tmp`;
@@ -249,12 +256,16 @@ function normalizeAnimeList(list) {
           .map((ep) => ({
             ...ep,
             number: Number(ep?.number),
+            season: clampSeason(ep?.season ?? 1),
             title: typeof ep?.title === "string" ? ep.title : "",
             videoUrl: typeof ep?.videoUrl === "string" ? ep.videoUrl : "",
             poster: typeof ep?.poster === "string" ? ep.poster : "",
           }))
           .filter((ep) => Number.isInteger(ep.number) && ep.number >= 1)
-          .sort((a, b) => a.number - b.number)
+          .sort((a, b) => {
+            if (a.season !== b.season) return a.season - b.season;
+            return a.number - b.number;
+          })
       : [];
 
     return {
@@ -710,6 +721,7 @@ app.post("/api/anime/:id", async (req, res) => {
         ? current.episodes.map((ep) => ({
             ...ep,
             number: Number(ep.number),
+            season: clampSeason(ep.season ?? 1),
             poster: typeof ep.poster === "string" ? ep.poster.trim() : "",
           }))
         : [];
@@ -746,7 +758,10 @@ app.post("/api/anime/:id", async (req, res) => {
 app.post("/api/anime/:id/episode/:epNumber/poster", async (req, res) => {
   const id = Number(req.params.id);
   const epNumber = Number(req.params.epNumber);
-  const { adminPassword, poster } = req.body || {};
+  const { adminPassword, poster, season } = req.body || {};
+  const hasSeason =
+    season !== undefined || req.query?.season !== undefined;
+  const seasonNum = clampSeason(season ?? req.query?.season ?? 1);
 
   if (!checkAdmin(req, adminPassword)) {
     return res.status(401).json({ error: "Неверный пароль админа" });
@@ -773,10 +788,16 @@ app.post("/api/anime/:id/episode/:epNumber/poster", async (req, res) => {
         ? db.animeList[index].episodes.map((ep) => ({
             ...ep,
             number: Number(ep.number),
+            season: clampSeason(ep.season ?? 1),
           }))
         : [];
 
-      const epIndex = episodes.findIndex((ep) => Number(ep.number) === epNumber);
+      let epIndex = episodes.findIndex(
+        (ep) => ep.season === seasonNum && Number(ep.number) === epNumber
+      );
+      if (epIndex === -1 && !hasSeason) {
+        epIndex = episodes.findIndex((ep) => Number(ep.number) === epNumber);
+      }
       if (epIndex === -1) {
         return { db, value: { error: "Серия не найдена", status: 404 } };
       }
@@ -784,6 +805,7 @@ app.post("/api/anime/:id/episode/:epNumber/poster", async (req, res) => {
       episodes[epIndex] = {
         ...episodes[epIndex],
         number: epNumber,
+        season: episodes[epIndex].season || seasonNum,
         poster: typeof poster === "string" ? poster.trim() : "",
       };
 
@@ -811,6 +833,7 @@ app.post("/api/anime/:id/upload-video", async (req, res) => {
   const rawFileName = path.basename(
     decodeURIComponent(String(req.headers["x-file-name"] || "video.mp4"))
   );
+  const seasonNum = clampSeason(req.headers["x-season-number"] ?? 1);
   const epNumber = Math.max(1, Number(req.headers["x-episode-number"]) || 1);
 
   if (!checkAdmin(req, "")) {
@@ -842,7 +865,7 @@ app.post("/api/anime/:id/upload-video", async (req, res) => {
   const ext = path.extname(rawFileName).toLowerCase() || ".mp4";
   const allowedExts = [".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi"];
   const safeExt = allowedExts.includes(ext) ? ext : ".mp4";
-  const savedName = `anime_${id}_ep_${epNumber}_${Date.now()}${safeExt}`;
+  const savedName = `anime_${id}_s${seasonNum}_ep_${epNumber}_${Date.now()}${safeExt}`;
   const r2Key = `episodes/${savedName}`;
 
   console.log(
@@ -882,17 +905,21 @@ app.post("/api/anime/:id/upload-video", async (req, res) => {
         ? currentAnime.episodes.map((ep) => ({
             ...ep,
             number: Number(ep.number),
+            season: clampSeason(ep.season ?? 1),
           }))
         : [];
 
       const existingEp = currentEpisodes.find(
-        (ep) => Number(ep.number) === epNumber
+        (ep) => ep.season === seasonNum && Number(ep.number) === epNumber
       );
 
       const nextEpisodes = [
-        ...currentEpisodes.filter((ep) => Number(ep.number) !== epNumber),
+        ...currentEpisodes.filter(
+          (ep) => !(ep.season === seasonNum && Number(ep.number) === epNumber)
+        ),
         {
           number: epNumber,
+          season: seasonNum,
           title: existingEp?.title || `Серия ${epNumber}`,
           videoUrl: fileUrl,
           poster:
@@ -900,7 +927,10 @@ app.post("/api/anime/:id/upload-video", async (req, res) => {
               ? String(existingEp.poster).trim()
               : "",
         },
-      ].sort((a, b) => Number(a.number) - Number(b.number));
+      ].sort((a, b) => {
+        if (a.season !== b.season) return a.season - b.season;
+        return Number(a.number) - Number(b.number);
+      });
 
       const updatedAnime = {
         ...currentAnime,
@@ -932,6 +962,9 @@ app.post("/api/anime/:id/upload-video", async (req, res) => {
 app.delete("/api/anime/:id/episode/:epNumber", async (req, res) => {
   const id = Number(req.params.id);
   const epNumber = Number(req.params.epNumber);
+  const rawSeason = req.query?.season ?? req.body?.season;
+  const hasSeason = rawSeason !== undefined;
+  const seasonNum = clampSeason(rawSeason ?? 1);
 
   if (!checkAdmin(req, req.body?.adminPassword)) {
     return res.status(401).json({ error: "Неверный пароль админа" });
@@ -950,9 +983,12 @@ app.delete("/api/anime/:id/episode/:epNumber", async (req, res) => {
 
       const updatedAnime = {
         ...db.animeList[index],
-        episodes: currentEpisodes.filter(
-          (ep) => Number(ep.number) !== epNumber
-        ),
+        episodes: currentEpisodes.filter((ep) => {
+          const sameEp = Number(ep.number) === epNumber;
+          if (!sameEp) return true;
+          if (!hasSeason) return false;
+          return clampSeason(ep.season ?? 1) !== seasonNum;
+        }),
       };
 
       db.animeList[index] = updatedAnime;
